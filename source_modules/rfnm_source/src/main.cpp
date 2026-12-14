@@ -3,10 +3,23 @@
 #include <gui/gui.h>
 #include <gui/smgui.h>
 #include <signal_path/signal_path.h>
-#include <librfnm/librfnm.h>
+#include <librfnm/device.h>
+#include <librfnm/rx_stream.h>
 #include <core.h>
 #include <utils/optionlist.h>
 #include <atomic>
+#include <utils/freq_formatting.h>
+
+struct ConnectionInfo {
+    std::string address;
+    rfnm::transport transport;
+};
+
+inline bool operator==(const ConnectionInfo& a, const ConnectionInfo& b) {
+    return ((a.address == b.address) && (a.transport == b.transport));
+}
+
+#define BUFFER_COUNT    rfnm::MIN_RX_BUFCNT
 
 SDRPP_MOD_INFO{
     /* Name:            */ "rfnm_source",
@@ -64,17 +77,23 @@ public:
 private:
     void refresh() {
         devices.clear();
-        auto list = librfnm::find(librfnm_transport::LIBRFNM_TRANSPORT_USB);
+        auto list = rfnm::device::find(rfnm::TRANSPORT_FIND);
         for (const auto& info : list) {
+            // Note: Will crash if device is available on both USB and Ethernet.
+            // Must find a way to represent both
+
             // Format device name
             std::string devName = "RFNM ";
-            devName += info.motherboard.user_readable_name;
+            devName += info.hwinfo.motherboard.user_readable_name;
             devName += " [";
-            devName += (char*)info.motherboard.serial_number;
+            devName += (char*)info.hwinfo.motherboard.serial_number;
             devName += ']';
 
             // Save device
-            devices.define((char*)info.motherboard.serial_number, devName, (char*)info.motherboard.serial_number);
+            ConnectionInfo cinfo;
+            cinfo.address = info.address;
+            cinfo.transport = info.transport;
+            devices.define((char*)info.hwinfo.motherboard.serial_number, devName, cinfo);
         }
     }
 
@@ -92,28 +111,35 @@ private:
         }
 
         // Open the device
-        librfnm* dev = new librfnm(librfnm_transport::LIBRFNM_TRANSPORT_USB, serial);
+        selectedConnInfo = devices.value(devices.keyId(serial));
+        rfnm::device* dev = new rfnm::device(selectedConnInfo.transport, selectedConnInfo.address);
+
+        // Query the device info
+        selectedDevInfo = *dev->get_hwinfo();
 
         // Define samplerates
         samplerates.clear();
-        samplerates.define(61440000, "61.44 MHz", 2);
-        samplerates.define(122880000, "122.88 MHz", 1);
+        samplerates.define(selectedDevInfo.clock.samp_rate_min, utils::formatFreq(selectedDevInfo.clock.samp_rate_min), selectedDevInfo.clock.samp_rate_min);
+        for (uint64_t sr = 1000000; sr < selectedDevInfo.clock.samp_rate_max; sr += 1000000) {
+            samplerates.define(sr, utils::formatFreq(sr), sr);
+        }
+        samplerates.define(selectedDevInfo.clock.samp_rate_max, utils::formatFreq(selectedDevInfo.clock.samp_rate_max), selectedDevInfo.clock.samp_rate_max);
 
         // Define daughterboards
         daughterboards.clear();
         for (int i = 0; i < 2; i++) {
             // If not present, skip
-            if (!dev->s->hwinfo.daughterboard[i].board_id) { continue; }
+            if (!selectedDevInfo.daughterboard[i].board_id) { continue; }
 
             // Format the daughterboard name
-            std::string name = (i ? "[SEC] " : "[PRI] ") + std::string(dev->s->hwinfo.daughterboard[i].user_readable_name);
+            std::string name = (i ? "[SEC] " : "[PRI] ") + std::string(selectedDevInfo.daughterboard[i].user_readable_name);
 
             // Add the daughterboard to the list
             daughterboards.define(name, name, i);
         }
 
         // Load options (TODO)
-        srId = samplerates.keyId(61440000);
+        srId = 0;
         dgbId = 0;
 
         // Select the daughterboard
@@ -139,40 +165,43 @@ private:
         }
     };
     
-    void selectDaughterboard(librfnm* dev, int id) {
+    void selectDaughterboard(rfnm::device* dev, int id) {
         // If no daugherboard is populated, give up
-        if (!dev->s->hwinfo.daughterboard[0].board_id && !dev->s->hwinfo.daughterboard[1].board_id) {
+        if (!selectedDevInfo.daughterboard[0].board_id && !selectedDevInfo.daughterboard[1].board_id) {
             flog::error("The selected device has no daughterboards");
             return;
         }
 
         // If the ID is not populated, select the other one
-        if (id >= 2 || !dev->s->hwinfo.daughterboard[id].board_id) {
+        if (id >= 2 || !selectedDevInfo.daughterboard[id].board_id) {
             selectDaughterboard(dev, 1 - id);
         }
 
         // Compute the channel offset
-        int offset = 0;
+        int chOffset = 0;
         for (int i = 0; i < id; i++) {
-            offset += dev->s->hwinfo.daughterboard[i].rx_ch_cnt;
+            chOffset += selectedDevInfo.daughterboard[i].rx_ch_cnt;
         }
 
         // Define antenna paths by going through all channels
         paths.clear();
-        int count = dev->s->hwinfo.daughterboard[id].rx_ch_cnt;
+        int count = selectedDevInfo.daughterboard[id].rx_ch_cnt;
         for (int i = 0; i < count; i++) {
+            // Get the RX channel
+            auto ch = dev->get_rx_channel(chOffset + i);
+
             // Go through each possible path
             for (int j = 0; j < 10; j++) {
                 // If it's the null path, stop searching
-                rfnm_rf_path path = dev->s->rx.ch[offset + i].path_possible[j];
+                rfnm_rf_path path = ch->path_possible[j];
                 if (path == RFNM_PATH_NULL) { continue; }
 
                 // Get the path
-                PathConfig pc = { path, offset + i, (uint16_t)(1 << (offset + i + 8))};
+                PathConfig pc = { path, chOffset + i, (uint16_t)(1 << (chOffset + i + 8))};
                 
                 // If it's not in the list, add it
                 if (!paths.valueExists(pc)) {
-                    std::string name = librfnm::rf_path_to_string(pc.path);
+                    std::string name = rfnm::device::rf_path_to_string(pc.path);
                     std::string capName = name;
                     if (std::islower(capName[0])) { capName[0] = std::toupper(capName[0]); }
                     paths.define(name, capName, pc);
@@ -180,15 +209,15 @@ private:
             }
 
             // Get the preferred path
-            PathConfig preferred_pc = { dev->s->rx.ch[offset + i].path_preferred, 0, 0 };
+            PathConfig preferred_pc = { ch->path_preferred, 0, 0 };
 
             // Make sure the path is accessible or give up
             if (!paths.valueExists(preferred_pc)) { continue; }
             
             // Set this channel as the channel of its prefered path (cursed af but lazy)
             const PathConfig& pc = paths.value(paths.valueId(preferred_pc));
-            ((PathConfig*)&pc)->chId = offset + i;
-            ((PathConfig*)&pc)->appliesCh = (uint16_t)(1 << (offset + i + 8));
+            ((PathConfig*)&pc)->chId = chOffset + i;
+            ((PathConfig*)&pc)->appliesCh = (uint16_t)(1 << (chOffset + i + 8));
         }
 
         // Dump antenna paths
@@ -206,7 +235,7 @@ private:
         dgbId = id;
     }
 
-    void selectPath(librfnm* dev, int dgbId, const std::string& path) {
+    void selectPath(rfnm::device* dev, int dgbId, const std::string& path) {
         // If the path doesn't exist, select the first path
         if (!paths.keyExists(path)) {
             selectPath(dev, dgbId, paths.key(0));
@@ -227,8 +256,9 @@ private:
         }
 
         // Get gain range
-        gainMin = dev->s->rx.ch[currentPath.chId].gain_range.min;
-        gainMax = dev->s->rx.ch[currentPath.chId].gain_range.max;
+        auto ch = dev->get_rx_channel(currentPath.chId);
+        gainMin = ch->gain_range.min;
+        gainMax = ch->gain_range.max;
     }
 
     static void menuSelected(void* ctx) {
@@ -247,37 +277,43 @@ private:
         if (_this->running) { return; }
 
         // Open the device
-        _this->openDev = new librfnm(librfnm_transport::LIBRFNM_TRANSPORT_USB, _this->selectedSerial);
+        auto info = _this->devices.value(_this->devId);
+        _this->openDev = new rfnm::device(info.transport, info.address);
 
         // Configure the stream
-        _this->bufferSize = -1;
-        _this->openDev->rx_stream(librfnm_stream_format::LIBRFNM_STREAM_FORMAT_CS16, &_this->bufferSize);
+        _this->bufferSize = 0;
+        _this->openDev->set_stream_format(rfnm::STREAM_FORMAT_CS16, &_this->bufferSize);
         if (_this->bufferSize <= 0) {
-            flog::error("Failed to configure stream");
+            flog::error("Failed to configure the stream");
         }
 
-        // Allocate and queue buffers
-        flog::debug("BUFFER SIZE: {}", _this->bufferSize);
-        for (int i = 0; i < LIBRFNM_MIN_RX_BUFCNT; i++) {
-            _this->rxBuf[i].buf = dsp::buffer::alloc<uint8_t>(_this->bufferSize);
-            _this->openDev->rx_qbuf(&_this->rxBuf[i]);
+        // Configure the device
+        _this->openDev->set_rx_channel_status(_this->currentPath.chId, RFNM_CH_RF_ON, RFNM_CH_STREAM_ON, false);
+        _this->openDev->set_samp_rate(_this->samplerates[_this->srId], false);
+        _this->openDev->set_rx_channel_freq(_this->currentPath.chId, _this->freq, false);
+        _this->openDev->set_rx_channel_gain(_this->currentPath.chId, _this->gain, false);
+        _this->openDev->set_rx_channel_rfic_lpf_bw(_this->currentPath.chId, _this->openDev->suggested_lpf_bw(_this->samplerates[_this->srId]), false); // TODO: Set from user value
+        _this->openDev->set_rx_channel_fm_notch(_this->currentPath.chId, _this->fmNotch ? rfnm_fm_notch::RFNM_FM_NOTCH_ON : rfnm_fm_notch::RFNM_FM_NOTCH_OFF, false);
+        _this->openDev->set_rx_channel_path(_this->currentPath.chId, _this->currentPath.path, false);
+
+        // Apply the configuration
+        rfnm_api_failcode fail = _this->openDev->apply(_this->currentPath.appliesCh);
+        if (fail != rfnm_api_failcode::RFNM_API_OK) {
+            flog::error("Failed to configure device: {}", (int)fail);
         }
 
         // Flush buffers
         _this->openDev->rx_flush();
 
-        // Configure the device
-        _this->openDev->s->rx.ch[_this->currentPath.chId].enable = RFNM_CH_ON;
-        _this->openDev->s->rx.ch[_this->currentPath.chId].samp_freq_div_n = _this->samplerates[_this->srId];
-        _this->openDev->s->rx.ch[_this->currentPath.chId].freq = _this->freq;
-        _this->openDev->s->rx.ch[_this->currentPath.chId].gain = _this->gain;
-        _this->openDev->s->rx.ch[_this->currentPath.chId].rfic_lpf_bw = 100;
-        _this->openDev->s->rx.ch[_this->currentPath.chId].fm_notch = _this->fmNotch ? rfnm_fm_notch::RFNM_FM_NOTCH_ON : rfnm_fm_notch::RFNM_FM_NOTCH_OFF;
-        _this->openDev->s->rx.ch[_this->currentPath.chId].path = _this->currentPath.path;
-        rfnm_api_failcode fail = _this->openDev->set(_this->currentPath.appliesCh);
-        if (fail != rfnm_api_failcode::RFNM_API_OK) {
-            flog::error("Failed to configure device: {}", (int)fail);
+        // Allocate and queue buffers
+        flog::debug("BUFFER SIZE: {}", _this->bufferSize);
+        for (int i = 0; i < BUFFER_COUNT; i++) {
+            _this->rxBuf[i].buf = dsp::buffer::alloc<uint8_t>(_this->bufferSize);
+            _this->openDev->rx_qbuf(&_this->rxBuf[i], true);
         }
+
+        // Start the stream
+        _this->openDev->rx_work_start();
 
         // Start worker
         _this->run = true;
@@ -298,21 +334,20 @@ private:
         if (_this->workerThread.joinable()) { _this->workerThread.join(); }
         _this->stream.clearWriteStop();
 
-        // Stop the RX streaming
-        _this->openDev->rx_stream_stop();
-
         // Disable channel
-        _this->openDev->s->rx.ch[_this->currentPath.chId].enable = RFNM_CH_OFF;
-        _this->openDev->set(_this->currentPath.appliesCh);
+        _this->openDev->set_rx_channel_status(_this->currentPath.chId, RFNM_CH_RF_OFF, RFNM_CH_STREAM_OFF, true);
 
         // Flush buffers
         _this->openDev->rx_flush();
+
+        // Stop the RX streaming
+        _this->openDev->rx_work_stop();
 
         // Close device
         delete _this->openDev;
 
         // Free buffers
-        for (int i = 0; i < LIBRFNM_MIN_RX_BUFCNT; i++) {
+        for (int i = 0; i < BUFFER_COUNT; i++) {
             dsp::buffer::free(_this->rxBuf[i].buf);
         }
 
@@ -322,8 +357,7 @@ private:
     static void tune(double freq, void* ctx) {
         RFNMSourceModule* _this = (RFNMSourceModule*)ctx;
         if (_this->running) {
-            _this->openDev->s->rx.ch[_this->currentPath.chId].freq = freq;
-            rfnm_api_failcode fail = _this->openDev->set(_this->currentPath.appliesCh);
+            rfnm_api_failcode fail = _this->openDev->set_rx_channel_freq(_this->currentPath.chId, freq, true);
             if (fail != rfnm_api_failcode::RFNM_API_OK) {
                 flog::error("Failed to tune: {}", (int)fail);
             }
@@ -365,7 +399,7 @@ private:
             SmGui::FillWidth();
             if (SmGui::Combo(CONCAT("##_rfnm_dgb_sel_", _this->name), &_this->dgbId, _this->daughterboards.txt)) {
                 // Open the device
-                librfnm* dev = new librfnm(librfnm_transport::LIBRFNM_TRANSPORT_USB, _this->selectedSerial);
+                rfnm::device* dev = new rfnm::device(_this->selectedConnInfo.transport, _this->selectedConnInfo.address);
 
                 // Select the daughterboard
                 _this->selectDaughterboard(dev, _this->dgbId);
@@ -382,7 +416,7 @@ private:
             SmGui::FillWidth();
             if (SmGui::Combo(CONCAT("##_rfnm_path_sel_", _this->name), &_this->pathId, _this->paths.txt)) {
                 // Open the device
-                librfnm* dev = new librfnm(librfnm_transport::LIBRFNM_TRANSPORT_USB, _this->selectedSerial);
+                rfnm::device* dev = new rfnm::device(_this->selectedConnInfo.transport, _this->selectedConnInfo.address);
 
                 // Select the atennna path
                 _this->selectPath(dev, _this->dgbId, _this->paths.key(_this->pathId));
@@ -409,23 +443,21 @@ private:
         SmGui::FillWidth();
         if (SmGui::SliderInt(CONCAT("##_rfnm_gain_", _this->name), &_this->gain, _this->gainMin, _this->gainMax)) {
             if (_this->running) {
-                _this->openDev->s->rx.ch[_this->currentPath.chId].gain = _this->gain;
-                rfnm_api_failcode fail = _this->openDev->set(_this->currentPath.appliesCh);
+                _this->openDev->set_rx_channel_gain(_this->currentPath.chId, _this->gain, true);
             }
             // TODO: Save
         }
 
         if (SmGui::Checkbox(CONCAT("FM Notch##_rfnm_", _this->name), &_this->fmNotch)) {
             if (_this->running) {
-                _this->openDev->s->rx.ch[_this->currentPath.chId].fm_notch = _this->fmNotch ? rfnm_fm_notch::RFNM_FM_NOTCH_ON : rfnm_fm_notch::RFNM_FM_NOTCH_OFF;
-                rfnm_api_failcode fail = _this->openDev->set(_this->currentPath.appliesCh);
+                _this->openDev->set_rx_channel_fm_notch(_this->currentPath.chId, _this->fmNotch ? rfnm_fm_notch::RFNM_FM_NOTCH_ON : rfnm_fm_notch::RFNM_FM_NOTCH_OFF, true);
             }
             // TODO: Save
         }
     }
 
     void worker() {
-        librfnm_rx_buf* lrxbuf;
+        rfnm::rx_buf* lrxbuf;
         int sampCount = bufferSize/4;
         uint8_t ch = (1 << currentPath.chId);
 
@@ -438,9 +470,9 @@ private:
         int count = 0;
         while (run) {
             // Receive a buffer
-            auto fail = openDev->rx_dqbuf(&lrxbuf, ch, 1000);
+            auto fail = openDev->rx_dqbuf(&lrxbuf, ch, 1000000);
             if (fail == rfnm_api_failcode::RFNM_API_DQBUF_NO_DATA) {
-                flog::error("Dequeue buffer didn't have any data");
+                //flog::error("Dequeue buffer didn't have any data");
                 continue;
             }
             else if (fail) { break; }
@@ -449,14 +481,13 @@ private:
             volk_16i_s32f_convert_32f((float*)&stream.writeBuf[(count++)*sampCount], (int16_t*)lrxbuf->buf, 32768.0f, sampCount * 2);
 
             // Reque buffer
-            openDev->rx_qbuf(lrxbuf);
+            openDev->rx_qbuf(lrxbuf, false);
 
             // Swap data
             if (count >= bufCount) {
                 if (!stream.swap(count*sampCount)) { break; }
                 count = 0;
             }
-            
         }
 
         flog::debug("Worker exiting");
@@ -470,11 +501,13 @@ private:
     bool running = false;
     double freq;
 
-    OptionList<std::string, std::string> devices;
+    OptionList<std::string, ConnectionInfo> devices;
     OptionList<std::string, int> daughterboards;
     OptionList<std::string, PathConfig> paths;
-    OptionList<int, int> bandwidths;
-    OptionList<int, int> samplerates;
+    OptionList<uint64_t, uint64_t> bandwidths;
+    OptionList<uint64_t, uint64_t> samplerates;
+    ConnectionInfo selectedConnInfo;
+    rfnm_dev_hwinfo selectedDevInfo;
     int gainMin = 0;
     int gainMax = 0;
     int devId = 0;
@@ -485,11 +518,11 @@ private:
     int gain = 0;
     bool fmNotch = false;
     std::string selectedSerial;
-    librfnm* openDev;
-    int bufferSize = -1;
+    rfnm::device* openDev;
+    size_t bufferSize = 0;
     std::string selectedPath;
     PathConfig currentPath;
-    librfnm_rx_buf rxBuf[LIBRFNM_MIN_RX_BUFCNT];
+    rfnm::rx_buf rxBuf[BUFFER_COUNT];
 
     std::atomic<bool> run = false;
     std::thread workerThread;
