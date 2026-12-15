@@ -79,21 +79,30 @@ private:
         devices.clear();
         auto list = rfnm::device::find(rfnm::TRANSPORT_FIND);
         for (const auto& info : list) {
-            // Note: Will crash if device is available on both USB and Ethernet.
-            // Must find a way to represent both
+            // Format the device identifier
+            std::string ident = (char*)info.hwinfo.motherboard.serial_number;
+            ident += ':';
+            switch (info.transport) {
+            case rfnm::TRANSPORT_USB:   ident += "USB"; break;
+            case rfnm::TRANSPORT_TCP:   ident += "TCP"; break;
+            case rfnm::TRANSPORT_LOCAL: ident += "LOC"; break;
+            default:                    ident += "UKN"; break;
+            };
 
             // Format device name
             std::string devName = "RFNM ";
             devName += info.hwinfo.motherboard.user_readable_name;
             devName += " [";
-            devName += (char*)info.hwinfo.motherboard.serial_number;
+            devName += ident;
             devName += ']';
+
+            flog::debug("Address: '{}'", info.address);
 
             // Save device
             ConnectionInfo cinfo;
             cinfo.address = info.address;
             cinfo.transport = info.transport;
-            devices.define((char*)info.hwinfo.motherboard.serial_number, devName, cinfo);
+            devices.define(ident, devName, cinfo);
         }
     }
 
@@ -466,6 +475,8 @@ private:
         int bufCount = (sampleRate / sampCount) / 200;
         if (bufCount <= 0) { bufCount = 1; }
         if (bufCount > maxBufCount) { bufCount = maxBufCount; }
+
+        // TODO: Clean this shit up
 
         int count = 0;
         while (run) {
